@@ -813,6 +813,143 @@ under `planning/archive/`, text unchanged.
   layout (media panel, emotes) bypasses the fetch and the size check; only worker-made data reaches it today.
   No override that saves the managed config after a key mismatch by entering every secret again.
 
+### M128 Security Headers On The Web App And A Bounded Public Status Route
+
+- **Source.** Suggestions 2 and 4 of `planning/suggestions-2026-11-25.md`, named by the owner on 2026-11-25
+  ("ja klingt gut" to 2, 3 and 4; 3 goes into M129 because it changes UI text). The security audit of
+  2026-11-25 listed frame-ancestors/CSP as hardening; its confirmed findings are M127's, in other files.
+- **Headers.** One `headers()` entry on `/:path*` in `next.config.ts`, values in `apps/web/lib/security-headers.ts`
+  (a file without the `@/` alias, because `next.config.ts` imports it). The unit test turns the source into
+  the regex the build writes to the routes manifest (`buildCustomRoute` of Next.js), so it checks the
+  matcher Next.js uses, not a copy. HSTS without `includeSubDomains` and `preload`, `DENY` and
+  `frame-ancestors 'none'` everywhere, `Referrer-Policy: same-origin`: the plan's recommendations, open
+  as owner questions below.
+- **Framing, per route.** No product page is meant to be framed: there is no `<iframe>` in `apps/web`, the
+  studio scene preview (`/api/scenes/preview`) answers SVG that the studio inlines, the on-air overlay is
+  rendered by the worker (satori), not by a browser source, and no public overlay or embed page exists
+  (the page routes are the admin pages, `/`, `/channel`, `/login` and `/setup`). So every route is `DENY`.
+- **Redirects moved into the middleware.** Next.js 15.5.14 answers a `redirects()` entry before it applies
+  `headers()` (`resolve-routes.js` in Next.js's router utilities, the redirect branch returns without the
+  collected headers): the 307 of `/broadcast` carried `location` alone, measured on the built image, and
+  its body was the target URL as text. Both reviewers held A3 unmet on that, so the 13 legacy paths moved
+  from `next.config.ts` into `apps/web/lib/legacy-redirects.ts`, answered by `middleware.ts`: the headers()
+  entries run before the middleware and its redirect branch returns them. The request's query is kept and
+  the target's `tab` wins, as `redirects()` merged them. The matcher repeats the paths as literals (Next.js
+  reads it statically); `workspace-routing.test.ts` runs the middleware on each path and keeps the matcher
+  equal to the map, and the e2e test checks the five headers on the 307 of `/broadcast`.
+- **Report-only policy.** `middleware.ts` (matcher `/channel`) puts a fresh 128-bit nonce into
+  `Content-Security-Policy-Report-Only` on the answer and on the forwarded request, where the app renderer
+  reads it and stamps every script. A client-sent `Content-Security-Policy` request header is dropped
+  first: the renderer reads that one before the report-only one, so it would choose the nonce stamped into
+  the client's own page (a reviewer's finding, now a unit test). No report endpoint (it would be a new unauthenticated write
+  surface); violations show in the console only. Development adds `'unsafe-eval'`.
+- **Status route.** `apps/web/lib/server/public-channel-status.ts`: one serialized body for everyone, at most 5 s old
+  (served while `now <= read + 5000`), a single shared read for concurrent misses, a failed read never
+  cached (`503`, fixed message, the log takes the error's message only). The limit (120 a minute per
+  address, cached hits counted, as the limiter runs first) uses its own store from the new
+  `createRateLimiter(maxKeys, keepAfterEviction)` in `rate-limit.ts`: the shared sign-in store evicts the
+  oldest-expiring buckets past 10 000 keys, and a test showed a route on that store letting 20 000
+  addresses evict a sign-in bucket. The route's store keeps 9 000 after an eviction, so a flood sorts
+  the map once per 1 000 new keys instead of on every request. 120 leaves room for a few tabs behind one
+  address: a tab whose stream keeps failing polls about 26 times a minute.
+- **playout.message.** Gone from `getPublicChannelSnapshot` and from the `PublicChannelSnapshot` type, so
+  from the JSON, the SSE stream and the server-rendered `/channel` alike; `/channel` never showed it (the
+  viewer-language test now feeds an old payload that still carries it). The contract table in
+  `docs/operations.md` names the stable fields; `overlay`, `engagement`, `activeScene`, `queuedAssets` and
+  `queueItems` are still sent but outside the contract. B5 builds its snapshot from
+  `createInitialSeedState()` (`packages/db`), because the `createState()` fixture is local to
+  `ops-state.test.ts`; the ops-state case for the removal uses `createState()`.
+- **Tests on the old code.** `security-headers.test.ts`: without the middleware the import fails; with the
+  old `next.config.ts` 3 of 5 fail (`expected [] to have a length of 1`). With the old `route.ts`,
+  `state.ts` and `live-broadcast.ts`: 9 of 38 route and snapshot tests fail, B7 by its timeout (20 000
+  uncached reads). The `rate-limit.test.ts` B7 case cannot fail on main except by the missing factory: it
+  guards against a route moved onto the shared store, shown red in a run with that change.
+- **Owner questions** (recommendation first): keep HSTS without `includeSubDomains`/`preload` (yes; a
+  proxy can widen it; a browser keeps it a year, also across a reverse repin); a report endpoint for the report-only policy (none); when to enforce the script
+  policy and widen it beyond `/channel` (after one candidate without a console report on the DUT); drop
+  `overlay`, `engagement` (recent chat and alerts), `activeScene`, `queuedAssets` and `queueItems` from the
+  public answer (recommended: yes, a later milestone; `/channel` reads none of them).
+- **Left (outside the milestone).** The server render of `/channel` (`apps/web/app/channel/page.tsx`) still reads the
+  state on every page load, uncached. The SSE stream reads the state for each connection every 5 s (the
+  audit's "share one snapshot across connections", `apps/web/lib/server/sse.ts`, M127's area). Behind
+  Cloudflare and Traefik the limit keys on the address the nearest proxy wrote, a Cloudflare edge, and
+  Cloudflare does not cache this path without a Cache Rule: viewers behind one edge share 120 a minute
+  (the page keeps its last snapshot on a `429`); the DUT check through the public host and the access log
+  show it. A direct caller is keyed on its socket address (Next.js writes it into `X-Forwarded-For`). The
+  sign-in store still sorts the whole map on every request once it is over its
+  bound (about 0.4 ms each at 10 000 keys). Whether Traefik's `headers` middleware replaces a header the
+  app set was not measured; the doc says so, gives the `curl -sI` check, and the DUT check covers the real
+  proxy. `apps/web/lib/server/rate-limit.ts` is shared with M127's sign-in work: whichever merges second
+  builds on `createRateLimiter`. Next.js's own trailing-slash redirect (a 308 from `/login/` to `/login`)
+  carries none of the five headers, since Next.js answers it like a `redirects()` entry; the final review
+  found it, the doc names it, and doing that redirect in the middleware for every path was not worth it.
+
+### M129 Admin Pages Lead With One Header, States Wear A Badge, Dangerous Buttons Look Dangerous
+
+- **Source.** Suggestions 3, 23, 24 and 25 of `planning/suggestions-2026-11-25.md`, named by the owner on
+  2026-11-25. For 24 the owner chose a fourth badge variant for "failing" on the existing critical tone
+  tokens, so an outage looks different from "needs setup" (`.badge-action`).
+- **Runbooks (3).** The line is built from `ADMIN_RUNBOOKS` (`apps/web/lib/admin-runbooks.ts`): *Safe
+  Upgrade Flow* and *Release Channels And Tags* in `docs/deployment.md`, *Backup And Restore* in
+  `docs/operations.md`. `tests/unit/doc-refs.test.ts` now walks `apps/web/{app,components,lib}` for every
+  `docs/*.md` it names and checks each runbook heading; renaming a heading turns it red. The page shows plain
+  text, so the sentence quotes the headings and leaves the paths bare (review: no Markdown marks on screen).
+- **One header (23).** The control room's own `AdminPageHeader` ("Operate the live 24/7 output from one
+  workspace.") and its Feed / Current / Next / Destination / Updates rail are gone; the shared top strip
+  and the Live workspace header remain. The moderation presence chip moved into the Live header's chips;
+  the Twitch chip was already there. Program library already had one header and only got the guard.
+  At 1440 x 900 *Open problems* moved from about y = 993 to about y = 685 (the design baseline image).
+  On a phone the control tab no longer shows a metric rail at all; the header's Feed chip keeps the feed
+  state in view, and the phone test (top below 1 400 px) stays green.
+- **State badges (24).** `apps/web/lib/row-state.ts` decides; `RowStateBadge` renders the `Badge`
+  primitive, whose `danger` variant now maps to `.badge-critical` (no other caller used it). An output
+  reads only its stored routing status (recovering is Failing: it is staged, not carrying the broadcast).
+  A source reads its breaker, its newest run and its drought alert, then `enabled` and the connector
+  address; open incidents are not read because one can stay open after its cause ended. The source row's
+  free-text worker status moved from a pill to plain text, so each row has one state pill.
+- **Buttons (25).** *Remove next* and *Delete curated set* are `.button-danger`. `.button:disabled` is
+  opacity 0.45, cursor not-allowed, border colour transparent (the border keeps its width, so a ghost
+  button does not change size) and no shadow. No group had two primaries; the e2e guard keeps it so.
+- **Baselines.** Recorded on a fresh stack with the default port 3020: the first recording used port 3129
+  and wrote it into the live-status wording baseline (`APP_URL is set to http://…:3129`), which CI would
+  fail, so it was discarded and recorded again. Changed: the live-control design images (desktop and
+  mobile) and the admin-settings, live-control and program-sources wording baselines. The program-library,
+  program-sources and admin-settings images stayed within the pixel tolerance, so the gate kept the old
+  look; they were deleted and recorded again on a third fresh stack, so the baseline shows the badges and
+  buttons. After review the Runbooks line lost its Markdown marks; the admin-settings images and wording
+  were recorded once more on a fourth fresh stack, then the gate without `--update`: `84 passed (7.7m)`.
+  The DOM checks in `tests/e2e/workspace-layout.spec.ts` carry every acceptance point.
+- **Wording exception.** `backup-and-restore` left the exception list of
+  `tests/unit/wording-identifiers.test.ts`: it was there only for the dead doc name, and the test fails on
+  an exception no surface uses any more.
+- **Left.** No design baseline covers the source detail page; its badge is checked in the DOM only. Review
+  questions for the owner, left as built: the top strip's Destination cell shows the lead output only (the
+  output count is in the *Sending to Twitch* lead row); a phone's control tab no longer shows *Updates:
+  Live / Polling*; a source before its first scan reads Ready, a disabled one Needs setup, and a disabled one
+  with an old failure stays Failing; the filled *Remove next* sits beside the filled primary *Pin on air*.
+
+### M130 The Smoke Scripts Share Their Helpers
+
+- **Source.** Item C5 of the order audit of 2026-11-25 (pull request #61); the owner chose it the same day.
+- **What moved.** `psql_query` (four smoke scripts, identical copies) and `read_env_value` and
+  `normalize_env_value` (`release-preflight.sh` and `portainer-stack-check.sh`; the preflight's copy had lost
+  its `local`) now live in `scripts/lib/script-helpers.sh`. The smoke scripts source it from their own
+  directory (`$(dirname -- "$0")`, made absolute); the two scripts that already set `ROOT_DIR` source it as
+  `$ROOT_DIR/scripts/lib/script-helpers.sh`. The library stays POSIX sh apart from `local`, because `release-preflight.sh` runs under `sh`.
+  Every call of the env readers sits in a command substitution, so adding `local` leaks nothing that a
+  caller read before.
+  `psql_query` still calls the `compose` each smoke script defines for its own project.
+- **Proof.** `tests/unit/script-helpers.test.ts` fails when any `.sh` under `scripts/` other than the
+  library defines one of the three again (a copy put back into `resume-smoke.sh` gave
+  `scripts/resume-smoke.sh: psql_query`, 1 failed), checks that the six users source the library and runs
+  the env readers under `sh`.
+  `portainer-stack-check.sh --dry-run`, run from `/` with the old and the new script, printed the same nine
+  lines. With images rebuilt from the branch: the release preflight the way CI runs it ("Release preflight
+  succeeded."), `pnpm test:queue-continuity`, `test:resume`, `test:runtime-parity` and `test:broadcast-path`
+  passed.
+- **Left alone.** `scripts/soak-monitor.sh` had no copy, so it is unchanged; it already needs `scripts/lib`
+  from the checkout for its readiness classifier (`docs/deployment.md`, step 10 of *Safe Upgrade Flow*).
+
 ### Suggestions 2026-10-04 to M112-M124, then M125
 
 Moved out of `PLANS.md`, text unchanged apart from the archive path.
