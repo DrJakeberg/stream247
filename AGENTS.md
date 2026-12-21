@@ -34,9 +34,10 @@ the conflict in the report.
   (`packageManager` in `package.json`); there is no npm lockfile.
 - UI text changes need the design and wording baselines re-recorded with `scripts/design-baseline.sh --update`
   (snapshots are not portable). First rebuild `stream247-web:test` from the branch (the dev stack runs only
-  postgres and web; `pnpm test:design-baseline:update` builds it and runs the script), stop any dev stack on
-  `DEV_STACK_PORT` (the script reuses a running one) and point `DEV_STACK_STATE_DIR` at a new, empty directory
-  (the default `.dev-stack` keeps its database through `dev-stack.sh down`). Without Docker, say so; CI checks them.
+  postgres and web; `pnpm test:design-baseline:update` builds it and runs the script) and point
+  `DEV_STACK_STATE_DIR` at a new, empty directory (the default `.dev-stack` keeps its database through
+  `dev-stack.sh down`). A dev stack already running is brought onto that image and directory by the script
+  itself. Without Docker, say so; CI checks them.
 - What you notice outside the milestone goes into the report as a list, not into the diff.
 
 ## Validation
