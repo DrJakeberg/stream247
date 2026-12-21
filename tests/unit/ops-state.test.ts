@@ -765,6 +765,20 @@ describe("ops state helpers", () => {
     expect(snapshot.presence.remainingMinutes).toBe(10);
   });
 
+  it("M127: the anonymous public snapshot carries no chat lines; the staff snapshot keeps them", () => {
+    const state = createState({
+      engagementEvents: [
+        { id: "m1", kind: "chat", actor: "Ada", message: "a line a moderator deleted", createdAt: "2026-11-25T10:00:00.000Z" },
+        { id: "m2", kind: "chat", actor: "Bob", message: "hello", createdAt: "2026-11-25T10:00:01.000Z" }
+      ]
+    });
+
+    expect(getBroadcastSnapshot(state).engagement.recentEvents).toHaveLength(2);
+    const publicSnapshot = getPublicChannelSnapshot(state);
+    expect(publicSnapshot.engagement.recentEvents).toEqual([]);
+    expect(JSON.stringify(publicSnapshot)).not.toContain("a line a moderator deleted");
+  });
+
   it("keeps recent moderation presence windows sorted newest-first even after expiry", () => {
     const recentWindows = getRecentPresenceWindows(
       createState({
@@ -930,6 +944,21 @@ describe("ops state helpers", () => {
     expect(snapshot.programme.next.map((group) => [group.title, group.startsAt])).toEqual(
       expect.arrayContaining([["Noon Show", "2026-04-07T12:00:00.000Z"]])
     );
+  });
+
+  it("M128: leaves the operator's status text out of the public snapshot", () => {
+    const base = createState();
+    const snapshot = getPublicChannelSnapshot({ ...base, playout: { ...base.playout, message: "Operator note 42" } });
+
+    expect(snapshot.playout).not.toHaveProperty("message");
+    expect(JSON.stringify(snapshot)).not.toContain("Operator note 42");
+    const full = getBroadcastSnapshot(base).playout;
+    expect(snapshot.playout).toEqual({
+      status: full.status,
+      currentTitle: full.currentTitle,
+      transitionState: full.transitionState,
+      overrideMode: full.overrideMode
+    });
   });
 
   it("M100: gives the public page the item on air with its start and length, and the block when the start is stale", () => {

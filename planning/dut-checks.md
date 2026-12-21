@@ -445,3 +445,115 @@ entries under its *DUT checks of 2.3.1 (run)*; the M107 entry below did not run 
   SQL
   ssh dut 'docker exec stream247-postgres-1 psql -U stream247 -d stream247 -At -c "SELECT status, COUNT(*) FROM incidents GROUP BY status"'
   ```
+
+- M127, after the repin: the migration ran and kept every session. Passes when the first command prints `1`
+  and the second prints only `0` lines (one per user; a value above `0` is fine only for a user who signed
+  out since the repin), and a browser that was signed in before the repin (after the M117 sign-in) is still
+  signed in.
+
+  ```sh
+  ssh dut 'docker exec stream247-postgres-1 psql -U stream247 -d stream247 -At -c "SELECT COUNT(*) FROM schema_migrations WHERE id = '"'"'20261125_001_user_session_epoch'"'"'"'
+  ssh dut 'docker exec stream247-postgres-1 psql -U stream247 -d stream247 -At -c "SELECT session_epoch FROM users"'
+  ```
+
+- M127, after the repin, by hand: a sign-out ends the account's other sessions. Sign in as the owner in two
+  browsers (or a normal and a private window), sign out in one, then reload an admin page in the other.
+  Passes when the other one lands on the sign-in page and the owner's `session_epoch` went up by one. A
+  `SESSION_COOKIE` the soak monitor holds for that account ends too: take a new one before a soak.
+
+- M127, after the repin: the pre-auth body limit holds behind Traefik. Passes when the command prints `413`
+  (a 20 KiB sign-in body; `000` or a proxy error page means the proxy refused it first, also a pass, say
+  which). Replace `<host>` with the public host name.
+
+  ```sh
+  ssh dut 'head -c 20000 /dev/zero | tr "\0" a | sed "s/^/{\"email\":\"x@y.z\",\"password\":\"/; s/$/\"}/" | curl -s -o /dev/null -w "%{http_code}\n" -H "Content-Type: application/json" --data-binary @- https://<host>/api/auth/login'
+  ```
+
+- M127, a few hours after the repin: the worker's Twitch writes still land. Passes when the first command
+  shows a `last_refresh_at` of the identity row younger than its token's lifetime (about four hours) and a
+  `last_metadata_sync_at` from the last hour, and the second prints `0` (a drop is expected only right after
+  a disconnect or reconnect under Admin → Settings → Twitch accounts; name any such change).
+
+  ```sh
+  ssh dut 'docker exec stream247-postgres-1 psql -U stream247 -d stream247 -At -c "SELECT status, last_refresh_at, last_metadata_sync_at FROM twitch_connection"'
+  ssh dut 'docker logs --since 6h stream247-worker-1 2>&1 | grep -c twitch.connection.write.dropped'
+  ```
+
+- M127, after the repin: overlay pictures still draw under the new size limit. Passes when the studio
+  preview of the live scene shows every logo and image layer it showed before the repin. A layer that is
+  now empty is either over 8192 px on a side or 16 megapixels or a raster whose size cannot be read: name its
+  address.
+
+- M127, once, by hand with a moderator of `jimpanse247` (never the bot `3JakeC` as the channel): a deleted chat
+  line leaves the stored recent events. Write a test line in the `jimpanse247` chat, check that it shows under
+  Admin → Overlays recent events, delete it on Twitch as a moderator, reload. Passes when the line is gone and
+  the command prints `0`.
+
+  ```sh
+  ssh dut 'docker exec stream247-web-1 node -e "fetch(\"http://127.0.0.1:3000/api/channel/live\").then((r) => r.json()).then((j) => console.log(j.engagement.recentEvents.length))"'
+  ```
+
+- M127, an hour after the repin: the source syncs still record their outcome (they now write only the sync
+  columns, and only while the URL is unchanged). Passes when every enabled YouTube and Twitch source shows a
+  `last_synced_at` from the last hour (a source in its 10-minute pause or deferred may lag one cycle; name it).
+  Then, by hand, disable one source under Admin → Sources while its sync runs (`source.sync` lines in
+  `docker logs -f stream247-worker-1`) and run the command again after the next cycle: passes when it is
+  still `f`. Then enable it again under Admin → Sources and confirm that the next cycle sets its status and
+  `last_synced_at` (the source feeds a pool on air while it is on).
+
+  ```sh
+  ssh dut 'docker exec stream247-postgres-1 psql -U stream247 -d stream247 -At -c "SELECT id, connector_kind, enabled, status, last_synced_at FROM sources WHERE connector_kind IN (\$\$youtube-playlist\$\$, \$\$youtube-channel\$\$, \$\$twitch-vod\$\$, \$\$twitch-channel\$\$) ORDER BY last_synced_at"'
+  ```
+
+- M127, after the repin, by the owner with a second factor: a sign-in asks for the code and lands in the
+  admin. Passes when the password alone leads to the code step and the code to the dashboard.
+
+- M127, at the first alert after the repin, only if alert mail is configured: the mail still arrives (it now
+  requires TLS, STARTTLS on ports other than 465). Passes when the mail arrives and the command, which counts
+  failed mail deliveries only (a failed Discord delivery does not count), prints `0`;
+  otherwise the relay offers no STARTTLS (*Alert mail needs TLS* in `docs/operations.md`).
+
+  ```sh
+  ssh dut 'docker logs --since 24h stream247-worker-1 2>&1 | grep alert.delivery | grep -cF "\"email\":{\"outcome\":\"failed\""'
+  ```
+
+- M128, after the repin: every answer carries the five security headers exactly once, behind the proxy in
+  front of `web` too (a proxy that adds its own copy sends two). Passes when the first command prints each
+  of the five lines once with the values of *Security Headers* in `docs/deployment.md`, plus one
+  `content-security-policy-report-only` line, and the second command prints the same five once each (run
+  from any machine; `<public host>` is the channel's public name). A header printed twice by the second
+  command means the proxy sets it as well: name the proxy and the header in the result (the remedy is in
+  the same section).
+
+  ```sh
+  ssh dut 'docker exec stream247-web-1 node -e "fetch(\"http://127.0.0.1:3000/channel\").then((r) => r.headers.forEach((v, k) => console.log(k + \": \" + v)))"' | grep -i -E "strict-transport|x-frame|content-security|x-content-type|referrer-policy"
+  curl -sI https://<public host>/channel | grep -i -E "strict-transport|x-frame|content-security|x-content-type|referrer-policy"
+  ```
+
+- M128, after the repin: `/channel` still works under its report-only policy. Passes when the page shows *Now*
+  and *Up next*, the live indicator follows the stream, and the browser's developer console on
+  `/channel` (desktop browser, one reload, a minute open) shows no message containing "Content Security
+  Policy". A report there blocks nothing; copy its text into the result.
+
+- M128, after the repin: the public status JSON is cached, limited and without the operator's status text.
+  Passes when the first command prints `0` (no `message` under `playout`), the second prints two equal
+  `generatedAt` lines (two reads in one process; on a mismatch the first read fell at the end of a 5-second
+  window: run it once more), the third, run a minute after the first two, prints `{"200":120,"429":1}`
+  (inside the container Next.js keys the request on its socket address, the loopback, which no viewer
+  behind the proxy shares; a count of `200` below 120 means something else polled from there in the same
+  minute: run it again a minute later), and the fourth, from any machine, prints `200` through the public
+  host.
+
+  ```sh
+  ssh dut 'docker exec stream247-web-1 wget -qO- http://127.0.0.1:3000/api/channel/live' | grep -o '"playout":{[^}]*}' | grep -c '"message"'
+  ssh dut 'docker exec stream247-web-1 node -e "(async () => { for (let i = 0; i < 2; i++) { const j = await (await fetch(\"http://127.0.0.1:3000/api/channel/live\")).json(); console.log(j.generatedAt); } })()"'
+  ssh dut 'docker exec stream247-web-1 node -e "(async () => { const n = {}; for (let i = 0; i < 121; i++) { const r = await fetch(\"http://127.0.0.1:3000/api/channel/live\"); n[r.status] = (n[r.status] ?? 0) + 1; } console.log(JSON.stringify(n)); })()"'
+  curl -s -o /dev/null -w '%{http_code}\n' https://<public host>/api/channel/live
+  ```
+
+- M129, after the repin, on a desktop browser at 1440 x 900 or larger: the state badges match the real outputs
+  and sources. On Live → *Control*, the page shows one header and the *Open problems* heading without
+  scrolling. While `jimpanse247` is live, the *Sending to Twitch* row of the output that carries the broadcast
+  starts with *Ready*, and an output that is not set up starts with *Needs setup*. On Program → *Sources*, every
+  row starts with *Ready*, *Needs setup* or *Failing*, and a source whose last sync failed reads *Failing*,
+  on its detail page too. Passes when no badge contradicts the status line under it.

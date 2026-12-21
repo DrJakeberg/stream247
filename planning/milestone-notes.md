@@ -710,6 +710,246 @@ under `planning/archive/`, text unchanged.
   Pull request #56 was then merged into this milestone's branch (`7cd9b0a`) with M126's wording kept in
   both places.
 
+### M127 The Findings Of The Security Audit Of 2026-11-25 Are Closed
+
+- **Source.** The security audit of 2026-11-25 on `7cd9b0a` (the code of `main` 42cdd53; its output is outside
+  this repository): 14 confirmed findings, three medium and eleven low, closed here on the owner's word
+  ("ja schließen", 2026-11-25). Its eight leads that need facts only the owner has are not part of M127.
+  Every fix sits at the last point that decides, and each has a test that fails on the old code.
+- **Lost updates on stored rows.** The common cause of five findings was a whole row (or record) read
+  without the state write lock and written back later. Each writer now changes only its own columns under
+  the lock, with the precondition in the `WHERE`: the sign-in writes `last_login_at` only
+  (`recordUserSignIn`, finding 12); the 2FA routes write the 2FA columns only while the row still has the
+  state and the secret they checked (`updateUserTwoFactorRecord`, 1 and 12); the Twitch sign-in binds a
+  grant only while it exists unbound or bound to that id and never writes its role
+  (`bindTeamAccessGrantRecord`, 9); the worker patches the Twitch connections only while
+  `(broadcaster_id, connected_at)` is the generation it read (`patchTwitch*ConnectionRecord`, 10); the
+  managed-config save reads, merges and writes under the lock through an updater (3). The first-run claim is
+  an `INSERT … ON CONFLICT … WHERE initialized = FALSE AND owner_email = ''` with the owner user in the same
+  transaction (4).
+- **Sign-out (6).** `users.session_epoch` (migration `20261125_001_user_session_epoch`) is part of the
+  session stamp; epoch 0 signs exactly the old stamp, so no cookie is ended by the update. The sign-out
+  advances it, for a valid session only (else a stale cookie could sign the user out again and again).
+  `persistState` carries the epoch from the stored row, never from the state it writes. The session lifetime
+  default is 14 days, the cookie's own.
+- **Pre-auth bodies (5).** `readBoundedText` refuses a declared or streamed body over the limit before
+  anything else: 16 KiB for sign-in, its 2FA step, first-run setup and the relay check (which keeps its
+  bare 403), 64 KiB for EventSub. No proxy limit (it would need the Portainer stack file).
+- **Audit flood (2).** Failed team sign-ins write the unprotected `twitch.login_rejected`, one per kind per
+  minute, ten per minute in all, and no longer touch the identity connection row. After review: a Twitch
+  account without a grant (`TwitchLoginNotAuthorizedError`) is its own kind `not-authorized`, so garbage codes
+  cannot take its row, and each written row names how many of its kind were left out since the last one.
+- **Key mismatch (11).** A managed-config save whose stored payload does not decrypt throws
+  `ManagedConfigKeyMismatchError` and writes nothing; every managed-config route answers 409.
+- **Rendering (7, 13).** `renderSceneSvg` is split into `prepareSceneLayout` (the picture fetches) and
+  `renderPreparedSceneSvg` (satori); only the second runs in the preview's serial queue. After review: the
+  fetch had been the only bound on how many prepared frames (up to 64 data: URIs of 4 MiB each) existed at
+  once, so a preview now takes one of two slots, at most one per user, before it fetches; a waiting request
+  holds only its scene and leaves when the studio aborts it. A fetched picture
+  whose header declares more than 8192 px on a side or 16 777 216 px is refused, as is a raster whose size
+  cannot be read; PNG, JPEG, GIF (screen and first frame), WebP and AVIF are read. SVG passes: measured with
+  resvg-js 2.6.2, an 8000 × 8000 PNG inside an SVG picture peaked at 101 MB RSS against 389 MB drawn
+  directly (102 MB without a picture), so resvg does not decode a raster nested in an SVG.
+- **Public data (8, 14).** The SSE stream sends a fixed error text and logs the detail (once per event and
+  message per minute, after review: an outage fails every open connection every 5 s); the public
+  snapshot carries `recentEvents: []`; Twitch `CLEARMSG`, `CLEARCHAT` with a login and a room clear delete
+  the stored chat rows (`deleteChatEngagementEvents`, by id, by display name as login, or all). After
+  review the bridge sends its chat appends and these deletes one after another, so a delete fired right
+  behind its message cannot commit first and miss the row.
+- **Review fixes elsewhere.** `updateUserTwoFactorRecord` refuses to write over an unreadable secret only
+  while 2FA is on; a turned-off leftover gates nothing, and keeping it left setup refusing for good after a
+  lost key. The key-mismatch texts (incident action, log hint, incident detail) no longer offer re-entering
+  the secrets as a way out, which the 409 closed; `docs/operations.md` has the reset for a lost key. The 2.4
+  rollback note advances every `session_epoch` instead of changing the owner password, which leaves Twitch
+  sessions alone.
+- **Decisions.** 2FA setup while 2FA is on is a plain 409 (the form never offers it; replacing the
+  authenticator is off, then on). The logout bump goes through the full session check, not the signature
+  alone. A sign-in whose user row vanished meanwhile issues no cookie. `updateOwnerAndInitialized` stays
+  (test setup uses it); bootstrap no longer calls it. Bootstrap that claimed the workspace but meets an
+  unreadable managed config answers 409 with no cookie; the owner signs in normally.
+- **Second part: the third pass (15-18).** The audit's third pass on the same code added four confirmed
+  findings, closed in a second commit. (15, medium) The second-factor challenge, which the sign-in returns
+  after the password alone, had the session's construction and key: in 2.3.1 it worked as an owner session,
+  and 2.4 refused it only because the M117 session has four parts. The challenge is now
+  `userId:issuedAt:2fa:hmac` under a key derived from the app secret (`HMAC(secret,
+  "stream247:two-factor-challenge")`); the session is unchanged, so nobody is signed out, and a challenge
+  pending at the update is refused (the password again, within its 5 minutes). 2.3.1 refuses the new
+  challenge twice: wrong key, and `2fa` where it reads the issue time. Side find: on the old code a session
+  whose stamp was all digits (about 1 in 1 850) also passed as a challenge (no bypass, the TOTP step still
+  ran). (16, medium; 17, low) The worker's source syncs and destination checks wrote whole rows back from a
+  snapshot read before minutes of yt-dlp calls, undoing an operator's disable, URL change or delete and
+  re-inserting a deleted row. `recordSourceSyncOutcomes` writes only `status`, `notes` and
+  `last_synced_at`, `WHERE id = $1 AND external_url = $2`; `replaceAssetsForSourceIds` takes
+  `expectedSourceUrls` and, under the same lock, leaves out a source that is gone or moved with its incoming
+  assets. `updateDestinationStatusRecord` writes only the status columns by id (five worker call sites);
+  the full upserts stay for creation and the API. A source disabled during a sync still gets its status and
+  assets (it keeps `enabled = false`). (18, low) Alert mail authenticated in plain text on ports other than
+  465: `smtpTransportOptions` sets `secure` on 465 and `requireTLS` on every other port, with or without a
+  login. A plain-text LAN relay now fails the delivery; no opt-out exists and none was added (owner
+  question below). No schema change in this part.
+- **Measurements.** See the M127 row in `PLANS.md`.
+- **Owner question (18).** Should TLS be required only when a login is configured? Recommendation: no, the
+  alert text itself would go out in plain text; a LAN relay can offer STARTTLS or the owner uses Discord.
+- **Left.** The web's `recover_outputs` (`apps/web/lib/server/broadcast.ts`) still writes a destination back
+  from its snapshot with `updateDestinationRecord` (short window, operator-triggered); the fix is
+  `updateDestinationStatusRecord`. The local library's scan writes its fixed row whole each cycle
+  (`name: "Local Media Library"`, `enabled: true`); the sources PUT and bulk routes accept that row, so a
+  rename or disable of it is undone within one cycle (deterministic and older than M127; the fix is an
+  insert-if-missing plus `recordSourceSyncOutcomes`). The worker logs nothing when `recordSourceSyncOutcomes`
+  or `updateDestinationStatusRecord` drops a write for a row that is gone or moved (the next cycle syncs the
+  new URL; a `source.sync.outcome.dropped` line like `twitch.connection.write.dropped` would help diagnosis).
+  The Twitch team sign-in still upserts a whole user row from its snapshot, not keyed on `twitch_user_id`
+  (no unique constraint): two overlapping first sign-ins of one account create two rows, and a sign-out then
+  advances the epoch of one of them only (narrow, older than M127; the fix is a keyed, column-scoped write
+  under the lock, or a sign-out that advances every row of that Twitch id). `failure_count` in `markDestinationFailure` stays
+  snapshot + 1, not an atomic increment. A banned user whose display name differs from the login and whose line left the 50-line ring
+  stays in the staff-only recent events (no login column). A stale `writeAppState` snapshot (a whole-state
+  write) can bring back chat rows that a moderation delete removed; `updateAppState` is not affected. The
+  web's `recordTwitchError` and `recordTwitchBroadcasterError` still write the whole connection row from an
+  unlocked snapshot (authenticated callers only). Operations and replay-cache validate their field pairs
+  against the snapshot, so two saves of opposite halves can store a misordered pair (the worker ignores a
+  misordered pair whole). The number of preview requests waiting for a slot is not capped (each holds only
+  its parsed scene and leaves on abort). A data: image in a
+  layout (media panel, emotes) bypasses the fetch and the size check; only worker-made data reaches it today.
+  No override that saves the managed config after a key mismatch by entering every secret again.
+
+### M128 Security Headers On The Web App And A Bounded Public Status Route
+
+- **Source.** Suggestions 2 and 4 of `planning/suggestions-2026-11-25.md`, named by the owner on 2026-11-25
+  ("ja klingt gut" to 2, 3 and 4; 3 goes into M129 because it changes UI text). The security audit of
+  2026-11-25 listed frame-ancestors/CSP as hardening; its confirmed findings are M127's, in other files.
+- **Headers.** One `headers()` entry on `/:path*` in `next.config.ts`, values in `apps/web/lib/security-headers.ts`
+  (a file without the `@/` alias, because `next.config.ts` imports it). The unit test turns the source into
+  the regex the build writes to the routes manifest (`buildCustomRoute` of Next.js), so it checks the
+  matcher Next.js uses, not a copy. HSTS without `includeSubDomains` and `preload`, `DENY` and
+  `frame-ancestors 'none'` everywhere, `Referrer-Policy: same-origin`: the plan's recommendations, open
+  as owner questions below.
+- **Framing, per route.** No product page is meant to be framed: there is no `<iframe>` in `apps/web`, the
+  studio scene preview (`/api/scenes/preview`) answers SVG that the studio inlines, the on-air overlay is
+  rendered by the worker (satori), not by a browser source, and no public overlay or embed page exists
+  (the page routes are the admin pages, `/`, `/channel`, `/login` and `/setup`). So every route is `DENY`.
+- **Redirects moved into the middleware.** Next.js 15.5.14 answers a `redirects()` entry before it applies
+  `headers()` (`resolve-routes.js` in Next.js's router utilities, the redirect branch returns without the
+  collected headers): the 307 of `/broadcast` carried `location` alone, measured on the built image, and
+  its body was the target URL as text. Both reviewers held A3 unmet on that, so the 13 legacy paths moved
+  from `next.config.ts` into `apps/web/lib/legacy-redirects.ts`, answered by `middleware.ts`: the headers()
+  entries run before the middleware and its redirect branch returns them. The request's query is kept and
+  the target's `tab` wins, as `redirects()` merged them. The matcher repeats the paths as literals (Next.js
+  reads it statically); `workspace-routing.test.ts` runs the middleware on each path and keeps the matcher
+  equal to the map, and the e2e test checks the five headers on the 307 of `/broadcast`.
+- **Report-only policy.** `middleware.ts` (matcher `/channel`) puts a fresh 128-bit nonce into
+  `Content-Security-Policy-Report-Only` on the answer and on the forwarded request, where the app renderer
+  reads it and stamps every script. A client-sent `Content-Security-Policy` request header is dropped
+  first: the renderer reads that one before the report-only one, so it would choose the nonce stamped into
+  the client's own page (a reviewer's finding, now a unit test). No report endpoint (it would be a new unauthenticated write
+  surface); violations show in the console only. Development adds `'unsafe-eval'`.
+- **Status route.** `apps/web/lib/server/public-channel-status.ts`: one serialized body for everyone, at most 5 s old
+  (served while `now <= read + 5000`), a single shared read for concurrent misses, a failed read never
+  cached (`503`, fixed message, the log takes the error's message only). The limit (120 a minute per
+  address, cached hits counted, as the limiter runs first) uses its own store from the new
+  `createRateLimiter(maxKeys, keepAfterEviction)` in `rate-limit.ts`: the shared sign-in store evicts the
+  oldest-expiring buckets past 10 000 keys, and a test showed a route on that store letting 20 000
+  addresses evict a sign-in bucket. The route's store keeps 9 000 after an eviction, so a flood sorts
+  the map once per 1 000 new keys instead of on every request. 120 leaves room for a few tabs behind one
+  address: a tab whose stream keeps failing polls about 26 times a minute.
+- **playout.message.** Gone from `getPublicChannelSnapshot` and from the `PublicChannelSnapshot` type, so
+  from the JSON, the SSE stream and the server-rendered `/channel` alike; `/channel` never showed it (the
+  viewer-language test now feeds an old payload that still carries it). The contract table in
+  `docs/operations.md` names the stable fields; `overlay`, `engagement`, `activeScene`, `queuedAssets` and
+  `queueItems` are still sent but outside the contract. B5 builds its snapshot from
+  `createInitialSeedState()` (`packages/db`), because the `createState()` fixture is local to
+  `ops-state.test.ts`; the ops-state case for the removal uses `createState()`.
+- **Tests on the old code.** `security-headers.test.ts`: without the middleware the import fails; with the
+  old `next.config.ts` 3 of 5 fail (`expected [] to have a length of 1`). With the old `route.ts`,
+  `state.ts` and `live-broadcast.ts`: 9 of 38 route and snapshot tests fail, B7 by its timeout (20 000
+  uncached reads). The `rate-limit.test.ts` B7 case cannot fail on main except by the missing factory: it
+  guards against a route moved onto the shared store, shown red in a run with that change.
+- **Owner questions** (recommendation first): keep HSTS without `includeSubDomains`/`preload` (yes; a
+  proxy can widen it; a browser keeps it a year, also across a reverse repin); a report endpoint for the report-only policy (none); when to enforce the script
+  policy and widen it beyond `/channel` (after one candidate without a console report on the DUT); drop
+  `overlay`, `engagement` (recent chat and alerts), `activeScene`, `queuedAssets` and `queueItems` from the
+  public answer (recommended: yes, a later milestone; `/channel` reads none of them).
+- **Left (outside the milestone).** The server render of `/channel` (`apps/web/app/channel/page.tsx`) still reads the
+  state on every page load, uncached. The SSE stream reads the state for each connection every 5 s (the
+  audit's "share one snapshot across connections", `apps/web/lib/server/sse.ts`, M127's area). Behind
+  Cloudflare and Traefik the limit keys on the address the nearest proxy wrote, a Cloudflare edge, and
+  Cloudflare does not cache this path without a Cache Rule: viewers behind one edge share 120 a minute
+  (the page keeps its last snapshot on a `429`); the DUT check through the public host and the access log
+  show it. A direct caller is keyed on its socket address (Next.js writes it into `X-Forwarded-For`). The
+  sign-in store still sorts the whole map on every request once it is over its
+  bound (about 0.4 ms each at 10 000 keys). Whether Traefik's `headers` middleware replaces a header the
+  app set was not measured; the doc says so, gives the `curl -sI` check, and the DUT check covers the real
+  proxy. `apps/web/lib/server/rate-limit.ts` is shared with M127's sign-in work: whichever merges second
+  builds on `createRateLimiter`. Next.js's own trailing-slash redirect (a 308 from `/login/` to `/login`)
+  carries none of the five headers, since Next.js answers it like a `redirects()` entry; the final review
+  found it, the doc names it, and doing that redirect in the middleware for every path was not worth it.
+
+### M129 Admin Pages Lead With One Header, States Wear A Badge, Dangerous Buttons Look Dangerous
+
+- **Source.** Suggestions 3, 23, 24 and 25 of `planning/suggestions-2026-11-25.md`, named by the owner on
+  2026-11-25. For 24 the owner chose a fourth badge variant for "failing" on the existing critical tone
+  tokens, so an outage looks different from "needs setup" (`.badge-action`).
+- **Runbooks (3).** The line is built from `ADMIN_RUNBOOKS` (`apps/web/lib/admin-runbooks.ts`): *Safe
+  Upgrade Flow* and *Release Channels And Tags* in `docs/deployment.md`, *Backup And Restore* in
+  `docs/operations.md`. `tests/unit/doc-refs.test.ts` now walks `apps/web/{app,components,lib}` for every
+  `docs/*.md` it names and checks each runbook heading; renaming a heading turns it red. The page shows plain
+  text, so the sentence quotes the headings and leaves the paths bare (review: no Markdown marks on screen).
+- **One header (23).** The control room's own `AdminPageHeader` ("Operate the live 24/7 output from one
+  workspace.") and its Feed / Current / Next / Destination / Updates rail are gone; the shared top strip
+  and the Live workspace header remain. The moderation presence chip moved into the Live header's chips;
+  the Twitch chip was already there. Program library already had one header and only got the guard.
+  At 1440 x 900 *Open problems* moved from about y = 993 to about y = 685 (the design baseline image).
+  On a phone the control tab no longer shows a metric rail at all; the header's Feed chip keeps the feed
+  state in view, and the phone test (top below 1 400 px) stays green.
+- **State badges (24).** `apps/web/lib/row-state.ts` decides; `RowStateBadge` renders the `Badge`
+  primitive, whose `danger` variant now maps to `.badge-critical` (no other caller used it). An output
+  reads only its stored routing status (recovering is Failing: it is staged, not carrying the broadcast).
+  A source reads its breaker, its newest run and its drought alert, then `enabled` and the connector
+  address; open incidents are not read because one can stay open after its cause ended. The source row's
+  free-text worker status moved from a pill to plain text, so each row has one state pill.
+- **Buttons (25).** *Remove next* and *Delete curated set* are `.button-danger`. `.button:disabled` is
+  opacity 0.45, cursor not-allowed, border colour transparent (the border keeps its width, so a ghost
+  button does not change size) and no shadow. No group had two primaries; the e2e guard keeps it so.
+- **Baselines.** Recorded on a fresh stack with the default port 3020: the first recording used port 3129
+  and wrote it into the live-status wording baseline (`APP_URL is set to http://…:3129`), which CI would
+  fail, so it was discarded and recorded again. Changed: the live-control design images (desktop and
+  mobile) and the admin-settings, live-control and program-sources wording baselines. The program-library,
+  program-sources and admin-settings images stayed within the pixel tolerance, so the gate kept the old
+  look; they were deleted and recorded again on a third fresh stack, so the baseline shows the badges and
+  buttons. After review the Runbooks line lost its Markdown marks; the admin-settings images and wording
+  were recorded once more on a fourth fresh stack, then the gate without `--update`: `84 passed (7.7m)`.
+  The DOM checks in `tests/e2e/workspace-layout.spec.ts` carry every acceptance point.
+- **Wording exception.** `backup-and-restore` left the exception list of
+  `tests/unit/wording-identifiers.test.ts`: it was there only for the dead doc name, and the test fails on
+  an exception no surface uses any more.
+- **Left.** No design baseline covers the source detail page; its badge is checked in the DOM only. Review
+  questions for the owner, left as built: the top strip's Destination cell shows the lead output only (the
+  output count is in the *Sending to Twitch* lead row); a phone's control tab no longer shows *Updates:
+  Live / Polling*; a source before its first scan reads Ready, a disabled one Needs setup, and a disabled one
+  with an old failure stays Failing; the filled *Remove next* sits beside the filled primary *Pin on air*.
+
+### M130 The Smoke Scripts Share Their Helpers
+
+- **Source.** Item C5 of the order audit of 2026-11-25 (pull request #61); the owner chose it the same day.
+- **What moved.** `psql_query` (four smoke scripts, identical copies) and `read_env_value` and
+  `normalize_env_value` (`release-preflight.sh` and `portainer-stack-check.sh`; the preflight's copy had lost
+  its `local`) now live in `scripts/lib/script-helpers.sh`. The smoke scripts source it from their own
+  directory (`$(dirname -- "$0")`, made absolute); the two scripts that already set `ROOT_DIR` source it as
+  `$ROOT_DIR/scripts/lib/script-helpers.sh`. The library stays POSIX sh apart from `local`, because `release-preflight.sh` runs under `sh`.
+  Every call of the env readers sits in a command substitution, so adding `local` leaks nothing that a
+  caller read before.
+  `psql_query` still calls the `compose` each smoke script defines for its own project.
+- **Proof.** `tests/unit/script-helpers.test.ts` fails when any `.sh` under `scripts/` other than the
+  library defines one of the three again (a copy put back into `resume-smoke.sh` gave
+  `scripts/resume-smoke.sh: psql_query`, 1 failed), checks that the six users source the library and runs
+  the env readers under `sh`.
+  `portainer-stack-check.sh --dry-run`, run from `/` with the old and the new script, printed the same nine
+  lines. With images rebuilt from the branch: the release preflight the way CI runs it ("Release preflight
+  succeeded."), `pnpm test:queue-continuity`, `test:resume`, `test:runtime-parity` and `test:broadcast-path`
+  passed.
+- **Left alone.** `scripts/soak-monitor.sh` had no copy, so it is unchanged; it already needs `scripts/lib`
+  from the checkout for its readiness classifier (`docs/deployment.md`, step 10 of *Safe Upgrade Flow*).
+
 ### Suggestions 2026-10-04 to M112-M124, then M125
 
 Moved out of `PLANS.md`, text unchanged apart from the archive path.

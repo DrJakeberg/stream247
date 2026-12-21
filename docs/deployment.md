@@ -115,6 +115,43 @@ Editing the local `docker-compose.yml` or `.env.production.example` does not cha
   is published on `127.0.0.1` only by default. Do not set `STREAM247_WEB_BIND=0.0.0.0` on a host
   reachable from the internet.
 
+### Security Headers (since M128)
+
+`web` sets these on every answer, pages, API routes, static assets, 404s and the redirects of the old admin
+paths (`/broadcast`, `/settings` and the like) alike. One answer carries none of them: the 308 with which
+Next.js itself drops a trailing slash (`/login/` to `/login`); the page it leads to does.
+
+- `Strict-Transport-Security: max-age=31536000`
+- `X-Frame-Options: DENY`
+- `Content-Security-Policy: frame-ancestors 'none'`
+- `X-Content-Type-Options: nosniff`
+- `Referrer-Policy: same-origin`
+
+The values are fixed at build time (`apps/web/lib/security-headers.ts`); there is no setting for them.
+
+- **HSTS** has no `includeSubDomains` and no `preload`: the app cannot know the other subdomains of the
+  host, and preload cannot be taken back quickly. Browsers ignore HSTS on plain-HTTP answers and on IP
+  addresses, so LAN access on `http://<ip>:3000` is unaffected. To widen it, set the header in the proxy.
+  A browser that has seen the header over HTTPS keeps it for a year from the last time it saw it, and
+  then upgrades every request to that host name to HTTPS, on any port: reach `web` on the LAN by its IP,
+  not by the public name on port 3000, and a lapsed certificate on that name cannot be clicked through.
+  A reverse repin to an older image does not undo it for those browsers.
+- **Framing.** No page of the product is meant to be loaded in a frame: the studio preview inlines its
+  SVG, and the on-air overlay is drawn by the worker, not by a browser source. Embedding `/channel` in
+  another site is refused by the browser.
+- **Report-only policy on `/channel`.** The public channel page also answers with
+  `Content-Security-Policy-Report-Only`: a script policy with a fresh nonce per request (`script-src 'self'
+  'nonce-…' 'strict-dynamic'`, `object-src 'none'`, `base-uri 'none'`, `connect-src 'self'`). It blocks
+  nothing; a violation shows as a console message containing "Content Security Policy" in the browser's
+  developer tools on `/channel`. There is no report endpoint.
+- **A proxy that sets the same headers.** Keep one source: either drop them in the proxy, or let the
+  proxy overwrite the app's values. Traefik's `headers` middleware (`stsSeconds`, `frameDeny`,
+  `contentTypeNosniff`, `referrerPolicy`, `contentSecurityPolicy`) is expected to replace a header the app
+  already set (by Traefik's documentation; not measured for this release, so check it with the `curl` line
+  below). nginx's `add_header` adds a second copy instead; pair it with `proxy_hide_header <name>;` for each header
+  it sets. The built-in Traefik profile adds none of them. Afterwards `curl -sI https://<host>/channel`
+  should list each header once.
+
 ## Secrets And Runtime Settings
 
 Belongs in `.env` (since M52 as pins, not requirements: `APP_URL` and `CHANNEL_TIMEZONE` are
@@ -136,8 +173,9 @@ wizard-managed and `APP_SECRET` is generated and persisted on the data volume wh
 - optional deployment-level output overrides (`STREAM_OUTPUT_WIDTH`, `STREAM_OUTPUT_HEIGHT`, `STREAM_OUTPUT_FPS`)
 - optional engagement flags (`STREAM_CHAT_OVERLAY_ENABLED`, `STREAM_ALERTS_ENABLED`, `TWITCH_EVENTSUB_SECRET`)
 - optional `SESSION_MAX_AGE_SECONDS` (read by `web`): how long a sign-in stays valid, in seconds from the
-  sign-in; default `2592000` (30 days), and a value that is not a positive integer falls back to it. The
-  browser keeps the session cookie for 14 days at most, so only a value below `1209600` shortens sessions
+  sign-in; default `1209600` (14 days, since M127; 30 days before), and a value that is not a positive
+  integer falls back to it. The browser keeps the session cookie for 14 days at most, so only a value below
+  the default shortens sessions; a longer one keeps only a copied cookie valid longer
 - optional `SOURCE_SYNC_LIMIT` (read by `worker`): how many entries one sync of a YouTube playlist, YouTube
   channel or Twitch archive lists (yt-dlp `--playlist-end`); default `200`. Each successful sync replaces
   the source's library entries with what the listing returned, so entries past the limit are not imported
@@ -392,267 +430,17 @@ Useful overrides:
 - `UPGRADE_REHEARSAL_IMAGE_TAG=main-<sha>` if you need to force a specific pre-release snapshot tag during rehearsal
 - `PORTAINER_URL`, `PORTAINER_API_KEY`, `PORTAINER_ENVIRONMENT_ID`, and `PORTAINER_STACK_NAME` for `./scripts/portainer-stack-check.sh`
 
-### Upgrading To 2.0
+### Upgrading To 2.0, 2.1 And 2.2
 
-2.0 is a major because three things an existing installation may notice change at once:
-
-- **The `redis` service leaves the stack.** Nothing ever connected to it (see *Removed Redis Service*
-  below). A stack that still defines it — the Portainer stack did until 2.0 — loses one container at
-  the update, and the four services that declared `depends_on: redis` are recreated once. `./data/redis`
-  stays on disk as an empty directory and can be deleted by hand. `REDIS_URL` is ignored.
-- **Controls that never did anything are gone from the studio** (M60): the scene's schedule-teaser and
-  queue-preview toggles, website-embed and widget layers, the engagement chat mode, style and alert
-  position. Stored values are kept and the API still accepts the fields, so a blueprint or a saved
-  draft from 1.5 imports unchanged; the fields simply no longer appear. "Show clock" and "Show next
-  item" now do what they say — an installation that had them switched off will see the clock and
-  the next card disappear from the picture after the upgrade. Switch them back on in `Studio → Scene`
-  if that was not the intent.
-- **The library upload accepts only what the scan ingests** — mp4, mkv, mov, m4v, webm. `.avi` and
-  audio files used to be copied to disk and ignored; they are now refused at upload with the list of
-  accepted formats.
-
-Also new, not breaking: every field carries an (i) explanation; the uplink tolerates a boundary seam
-of up to 60 s (`-dts_delta_threshold 60`) and logs the seam skew; a replay download gets at least the
-content's running time; a replay that airs again within the retention horizon stays cached.
-
-Automatic programming also stops choosing an item whose source will not serve it. Three consecutive
-failed prefetch probes take an item out of automatic selection; one clean probe puts it back, and the
-asset page grows a **Clear probe failures and retry** button while an item is out. A warning incident
-per source (`playout.source-unplayable.<sourceId>`) names how many of its items are being skipped and
-stays open until the source serves them again. `include_in_programming` is never touched: what the
-operator chose stays theirs. Expect this incident to appear at the upgrade if a source has rotted —
-that is the point of it, the items were already being skipped silently.
-
-Upgrade path: back up PostgreSQL, repin the three `STREAM247_*_IMAGE` tags to `v2.0.0`, redeploy.
-Rollback is the reverse repin; the schema changes in 2.0 are additive.
-
-### Upgrading To 2.1
-
-2.1 changes no stack file; it is a repin of the three `STREAM247_*_IMAGE` tags. It adds one column,
-`pools.source_cursors` (migration `20261001_001_pool_source_cursors`, additive, applied on the first
-start), so back up PostgreSQL before the repin. One new managed setting (`twitchBotLogin`, env fallback
-`TWITCH_BOT_LOGIN`) lives in the existing managed configuration. Rollback is the reverse repin: an older
-image ignores the new column; see *Pool source alternation* below for what a rollback and a later
-re-upgrade do to a pool's position.
-
-- **Twitch accounts.** Admin → Settings has a new *Twitch accounts* panel that separates the broadcast
-  channel (where the stream key sends video and viewers watch) from the bot account (chat,
-  moderation). The broadcast channel login moved there from *Managed credentials*; its stored value is
-  kept. The existing bot connection keeps working without reconnecting. New:
-  - the bot connect refuses another account than the configured bot login, and the broadcast channel
-    itself while a split is set up (nothing stored, token revoked, audited as `twitch.bot.rejected`);
-    both connect flows make Twitch show which account is signing in;
-  - alerts target the broadcast channel: follow with the bot as moderator; sub, cheer and
-    channel-points only once the channel owner is connected, whose connection now also asks for their
-    read scopes — **a channel owner connected before 2.1 must reconnect once** to grant them (the panel
-    and the info incident `twitch.eventsub.waiting-for-channel-owner` say so). Stream247's old
-    subscriptions on the bot account's own channel are removed on the first sync;
-  - labels that called the bot "broadcaster" say "bot account"; the live header shows both accounts.
-
-- **YouTube playback.** A YouTube item is resolved through ordered format candidates (split
-  H.264+AAC, any split tracks, a combined file, split tracks at any height) instead of
-  `--format best`, which YouTube no longer serves for most uploads, and may play as two ffmpeg inputs
-  (video and audio). A candidate that resolves but cannot be opened is skipped for that item for
-  30 minutes. `STREAM247_YOUTUBE_PLAYBACK_FORMATS` overrides the list (yt-dlp selectors separated by
-  `|`). A live-source PiP over a split YouTube item attaches video-only, since the programme sound
-  is its own input.
-- **The programme on air keeps its input.** Playout no longer re-resolves the item it is playing
-  every cycle; before 2.1 a failed re-resolve switched a running YouTube item to the fallback after
-  about 18 seconds.
-- **Quarantine.** The counters behind *three failed probes take an item out of automatic selection*
-  now survive whole-state writes (before 2.1 any of them reset every counter) and count each probe
-  result once. Expect items that were silently rotating back onto the air to stay out after the
-  upgrade; the asset page's **Clear probe failures and retry** puts one back by hand.
-- **Item order.** Each source of a pool plays its own items oldest first by publish date, else by the
-  date Stream247 first saw the item; a Twitch channel's archives first seen in the same sync follow
-  their VOD id, and then the title and the asset id decide. Which source plays next is the *Pool source
-  alternation* below. Before 2.1 every source sync stamped its items with the sync time and no listing
-  carried a date, so a pool really played each source alphabetically. A sync now keeps an item's first-seen date, a publish date once known and a
-  known duration. YouTube channel and playlist listings ask yt-dlp for approximate publish dates
-  (`youtubetab:approximate_date`): YouTube's relative age ("3 months ago") counted back from the sync
-  time, so older items fall into shared month or year buckets and order by title inside one; the first
-  value seen is kept. Items already in the catalog keep the time of their last 2.0 sync as their
-  first-seen date, and a Twitch archive that drops out of a listing and comes back is first seen again
-  and plays after the newer ones. Expect the order, and so the next item, to change once after the
-  upgrade. A finished VOD download now writes only its cache columns instead of reverting the item's
-  title, category, dates and include flag to what they were when it started. When a Twitch VOD cannot
-  be prepared and there is no global fallback, the bridge is still a library file before a remote item
-  of the same fallback priority, whatever their dates.
-- **Pool source alternation.** A pool with several sources now alternates between them: the next item
-  comes from the next source in the order the pool lists them, and each source plays its own items
-  oldest first, looping from its own position (stored in the new `pools.source_cursors` column, added
-  by migration `20261001_001_pool_source_cursors`). A TwitchYoutube-style pool that played one long
-  source block after the other switches to Twitch, YouTube, Twitch, ... on its first pick after the
-  upgrade: its stored cursor is a Twitch archive, so the first pick is the oldest YouTube item, and
-  Twitch then carries on after that archive. A pool with one source plays as before. Skip, a
-  quarantined or cooling-down item and an excluded item no longer send the pool back to its oldest
-  item; it carries on after them. Editing a pool keeps where it stands (an edit used to write back the
-  position it had read, which could undo an item the worker had just started). The schedule preview
-  and the week lens show the alternation, and an insert asset whose cadence is 0 appears there as the
-  ordinary item it plays as. An item that has left the catalog (a Twitch archive that dropped out of a
-  listing) cannot be continued after: its source restarts at its oldest item, while the alternation
-  goes on. **Rollback and re-upgrade:** an image older than 2.1 moves only the pool's cursor and leaves
-  `source_cursors` as it was (or empties it on a whole-state write). Back on 2.1, the source of the
-  cursor carries on after the cursor; the pool's other sources carry on from where 2.1 last left them,
-  or from their oldest item if the map was emptied, so they may repeat items the older image aired in
-  between.
-- **Operator controls.** Play now and Play insert switch straight to the chosen item at the next
-  playout cycle; before 2.1 they put the reconnect slate on air for one cycle, dropped the insert
-  without a trace and started a different pool item from its beginning. With the relay no operator
-  action shows the slate any more (direct RTMP mode keeps it for restarts); Pin and Fallback switch at
-  the next cycle without a restart, Force reconnect is refused and Recover outputs leaves the programme
-  alone, because the uplink owns the connection. Play now refuses the item on air, an item under a
-  skip hold, any item while a Pin or Fallback runs, and a Twitch archive that is neither downloaded nor
-  allowed to play from Twitch; a dropped insert is logged (`playout.insert.dropped`, runtime event and
-  audit row), an insert ended by its duration bound or a feed watchdog no longer replays, Resume
-  cancels a Play now, Replay previous has an item again (shown as *Previous item*), and a Move next or
-  Replay previous item from outside the running pool plays to its end instead of being cut after one
-  cycle. After an insert the pool continues with its next item; the interrupted item is not resumed.
-  See `docs/operations.md`, *Operator controls*.
-
-### Upgrading To 2.2
-
-2.2.0 was not released (*Upgrading To 2.3* below): these notes describe the six changes of
-2.2.0-rc.1, which ship with 2.3.0, and still apply to that upgrade.
-
-The release after 2.1.0 carries six changes at once (M75, M76, M78, M79, M80, M82). As one upgrade:
-
-- **Stack and schema.** No stack file changes; it is a repin of the three `STREAM247_*_IMAGE` tags. Two
-  tables are added: `source_breakers` (migration `20261001_002_source_breakers`) and `as_run_log` with
-  its two indexes, `as_run_log_started_at_idx` and the partial `as_run_log_open_idx` (migration
-  `20261001_003_as_run_log`). Both migrations are additive and applied on the first start, and the same
-  statements are in the base schema for a fresh install. Back up PostgreSQL once before the repin. Both
-  tables start empty.
-- **After the repin.** The next-item poll and the skip bar are English until the channel language is
-  set; a channel that relied on the German panels sets it to German (*Viewer Language* below). Where
-  egress from the playout container is filtered, allow it to reach the output hosts (*A Network Outage
-  Is Not A Source Fault* below).
-- **Rollback** is the reverse repin. An older image ignores both tables and the language setting and
-  restores the old behaviour. Two things it leaves for the operator: an open
-  `playout.source-breaker.<sourceId>` incident, which it never resolves, and the as-run row that was on
-  air, which stays open until a re-upgrade (*Source Circuit Breaker* and *As-Run Log* below).
-
-The six notes below say what each change does, and what a rollback does to it.
-
-#### Source Circuit Breaker (M75)
-
-Adds the table `source_breakers`. It starts empty, which means every source is in play, exactly as
-before.
-
-- **What changes.** When the playout's probes fail on three different items of one source with no clean
-  probe of it in between (a Twitch archive still downloading does not count), every pool passes that
-  source over for 30 minutes (doubling on every failed
-  retry, at most 6 h) and then tries one item of it; a clean probe brings it back. One incident per held
-  source, `playout.source-breaker.<sourceId>`, which stands in for that source's
-  `playout.source-unplayable` incident while it is open. The source page shows the hold and offers owners
-  and admins **Close breaker now**. See `docs/operations.md`, *A source is held out of programming*.
-- **Rollback.** An older image ignores the table, so a held source is in play again at once; per-item
-  quarantine is unchanged. It does not know the breaker's incident either: a
-  `playout.source-breaker.<sourceId>` incident that is open at the rollback stays open, although the
-  source is back in the rotation, until it is resolved by hand under `Live → Status`. A later re-upgrade
-  reads the rows as they were left: a breaker whose cooldown ran out in between is half-open and tries
-  one item at the next pick, and an incident still open is resolved by itself once its breaker is
-  closed.
-
-#### As-Run Log (M76)
-
-Adds the table `as_run_log` with two indexes: `as_run_log_started_at_idx` and the partial
-`as_run_log_open_idx` (the open row, which every start closes). The table starts empty; the first
-playout start after the upgrade writes the first row.
-
-- **What changes.** Every playout process run leaves one row: what aired, how, and why it ended. The
-  *On air, last 24 hours* panel on `/live?tab=status` and `GET /api/as-run` read it; see
-  `docs/operations.md`, *What was on air at a given time?*. The playout writes it without waiting for the
-  database, so a slow or failing write (logged as `as_run.write_failed`) never delays a switch. Rows are
-  kept 90 days; at a few hundred starts a day that is a few tens of thousands of rows, a few megabytes.
-- **After the repin.** The playout container's restart closes nothing (the table is empty); from the
-  second redeploy on, the run that was on air is closed as `process-gone` at the new playout's boot.
-- **Rollback.** An older image ignores the table and writes no rows; the rows written so far stay. The
-  row that was on air at the rollback stays open (the panel shows it as on air) until a later re-upgrade
-  closes it as `process-gone` at its first boot, with that boot as its end: a `process-gone` end is
-  only an upper bound.
-
-#### Operator Precedence (M78)
-
-Behaviour only: no table, no migration. Operator actions end what they replace,
-and viewers never override the operator:
-
-- **Skip during a Pin or Fallback** ends the override (the audit row says so) and the schedule
-  continues; before, the pinned item started again from its beginning. Pinning an item a Skip holds out
-  lifts that hold.
-- **A Live Bridge takeover** ends an operator insert: one on air is not replayed after the release, a
-  pending one is dropped (`playout.insert.dropped`, `live-bridge`). Play now is refused while the bridge
-  is pending or on air.
-- **Chat skip votes** neither start nor count while a Pin or Fallback holds the air; the bot says why,
-  at most once a minute. A vote that passed is dropped when its item has left the air before the worker
-  applies it, or a Skip already holds it out (`chat.skip.stale`); before, it overwrote the skip hold and
-  restarted whatever was on air.
-- **Rollback.** An older image restores the old behaviour; nothing is stored that it would misread.
-
-See `docs/operations.md`, *Operator controls*.
-
-#### Chat Never Skips An Operator Insert (M79)
-
-Behaviour only: no table, no migration. Chat skip votes neither start nor count
-while the operator's Play now / Insert is pending or on air, a vote that passed just before is not
-applied (`chat.skip.paused` with `hold: insert`, audit row `chat.skip.refused`), and the bot says why at
-most once a minute, sharing the cooldown with the Pin and Fallback lines. Before, a passed vote cut the
-insert. A pool's automatic insert and a cue point insert stay skippable. The pause follows what is on
-air: an insert that could not be prepared again after a Soft restart or a redeploy of the playout
-container, with the fallback covering it, pauses nothing, and the next cycle ends it
-(`playout.insert.ended`, `prepare-failed`, runtime event and audit row) so the schedule continues;
-before, it was resolved again on every cycle with the fallback on air until Resume schedule. An older
-image restores the old behaviour; nothing is stored. See `docs/operations.md`, *Operator controls*.
-
-#### Viewer Language (M80)
-
-No table, no migration. The new channel language lives in the managed config
-next to the time zone and is English until someone sets it, so an upgraded channel keeps speaking
-English. To switch a channel to German, choose `German (Deutsch)` under `Admin → Settings → Channel
-language`. That route needs no restart: the chat bot, the Twitch title and the public page follow with
-their next refresh, and the picture with the next playout cycle while a programme is on air (during a
-standby or reconnect slate the picture changes when the next programme starts, as with the time zone).
-`CHANNEL_LANGUAGE=de` in the environment does the same and beats the saved value, but it is an
-environment change like any other: the running containers do not see an edited `stack.env` until they
-are recreated (`docker compose up -d`, or a redeploy in Portainer). The admin interface stays English.
-
-What changes on air without touching the setting:
-
-- The next-item poll and the skip bar were German on every channel. They now follow the channel
-  language, so a channel that relied on the German panels must be set to German after the upgrade.
-- English wording, fixed on purpose: `No next block configured` and `Nothing scheduled next` are now
-  `Nothing scheduled`; the standby state reads `Stand by` everywhere (was `Standby`, `Replay standby`
-  and `Please wait, restream is starting`, now `Stand by, we’ll be right back`); the bot's no-room
-  reply says `1 layer`. In German, `1 von 1 Stimmen` is now `1 von 1 Stimme`.
-- The public page `/channel` names the time zone (`Central European Time`) instead of printing its
-  IANA id, and shows a viewer's status line where it printed the playout's status message.
-
-Stored values are not migrated. The studio's six built-in headlines stay in the database in English;
-a value still equal to its English default is shown in the channel language, anything you wrote is
-shown as written (`docs/operations.md`, *What Viewers Read*). An older image ignores the setting and
-restores the old texts.
-
-#### A Network Outage Is Not A Source Fault (M82)
-
-Behaviour only: no table, no migration, no new setting. A probe that fails with a
-network error (name resolution, connecting, a timeout) while the channel's own way out is down is
-counted neither by per-item quarantine nor by the source breaker (M75); the log has
-`playout.probe.network_outage` instead. See `docs/operations.md`, *The channel's own network was down*.
-
-One thing the playout container does that it did not do before: when such a failure is about to be
-counted, it resolves the host of each enabled output (`live.twitch.tv:1935` for the default Twitch
-output, at most two hosts) and opens one TCP connection to it, closed at once, at most once per ten
-seconds. In relay mode only the uplink container talked to that host until now. Where egress from the
-playout container is filtered, allow it to reach the output hosts: if it cannot, every network-looking
-probe failure reads as an outage and goes uncounted, so a remote host that is really down is no longer
-quarantined or held for that kind of error. An older image counts every failed probe again; nothing is
-stored.
+These notes are in `planning/archive/upgrades-2.0-2.2.md`. An install on 2.1.0 starts at *Upgrading To
+2.3* below and reads *Upgrading To 2.2* in that file as well (2.2.0 was never released).
 
 ### Upgrading To 2.3
 
 2.2.0 was never released: `v2.2.0-rc.1` was tagged but never deployed, its release commit was never
 tagged, and no 2.2.0 images exist. 2.3.0 is the first release after 2.1.0. It carries the changes of
-2.2.0-rc.1 (M75, M76, M78, M79, M80, M82; the notes under *Upgrading To 2.2* above apply unchanged) and
+2.2.0-rc.1 (M75, M76, M78, M79, M80, M82; the notes under *Upgrading To 2.2* in
+`planning/archive/upgrades-2.0-2.2.md` apply unchanged) and
 M84-M105. This section is that one upgrade from 2.1.0, and the way back.
 
 - **Before the repin.** Back up PostgreSQL and keep the dump: restoring it is one of the two ways back
@@ -663,7 +451,8 @@ M84-M105. This section is that one upgrade from 2.1.0, and the way back.
   ```
 
 - **Stack.** No stack file changes; it is a repin of the three `STREAM247_*_IMAGE` tags. One new optional
-  variable, `CHANNEL_LANGUAGE` (*Viewer Language* above).
+  variable, `CHANNEL_LANGUAGE` (*Viewer Language* in
+  `planning/archive/upgrades-2.0-2.2.md`).
 - **Schema.** Seven migrations, applied on the first start; the base schema has the same statements for a
   fresh install. All are additive except the scrub, which is one-way on purpose:
 
@@ -684,8 +473,9 @@ M84-M105. This section is that one upgrade from 2.1.0, and the way back.
   ```
 
 - **After the repin, the operator.** Set `Admin → Settings → Channel language` (a channel speaks English
-  until it is set; *Viewer Language* above). Where egress from the playout container is filtered, let it
-  reach the output hosts (*A Network Outage Is Not A Source Fault* above). With *Viewer control* on
+  until it is set; *Viewer Language* in `planning/archive/upgrades-2.0-2.2.md`). Where egress from the
+  playout container is filtered, let it reach the output hosts (*A Network Outage Is Not A Source Fault*,
+  same file). With *Viewer control* on
   (`Studio → Engagement`) the chat bot now answers `!commands`, `!now`, `!next` and every `!request`; each
   answer has its own switch there, all on after the upgrade. The stream key the install already has stays
   where it is; `Studio → Output` now shows and edits it (M99).
@@ -776,8 +566,8 @@ docker compose exec -T postgres pg_restore -U stream247 -d stream247 --no-owner 
 
 What 2.1.0 then does with what 2.3 left behind; none of it needs a step:
 
-- **M75, M76.** As under *Upgrading To 2.2*: a held source is in play at once, and an open
-  `playout.source-breaker.<sourceId>` incident and the as-run row that was on air stay open.
+- **M75, M76.** As under *Upgrading To 2.2* (`planning/archive/upgrades-2.0-2.2.md`): a held source is in
+  play at once, and an open `playout.source-breaker.<sourceId>` incident and the as-run row that was on air stay open.
 - **M85.** The scrub is one-way: redacted text stays redacted. 2.1.0's audit sink does not redact, so a
   stream key quoted into an audit entry after the rollback stays there. A channel time zone that `Intl`
   rejects breaks the schedule again.
@@ -859,13 +649,13 @@ whole chapter list).
 
 ### Upgrading To 2.4
 
-2.4 is 2.3.1 plus M111-M126: the suggestions of 2026-10-04 (M112-M123), resuming an interrupted item (M124),
-the closed findings of the security audit of 2026-10-27 (M125) and the fixes of the review of the production
-stack of 2026-10-29 (M126); M111 changes the soak monitor only.
+2.4 is 2.3.1 plus M111-M127: the suggestions of 2026-10-04 (M112-M123), resuming an interrupted item (M124),
+the closed findings of the security audits of 2026-10-27 (M125) and 2026-11-25 (M127) and the fixes of the
+review of the production stack of 2026-10-29 (M126); M111 changes the soak monitor only.
 `CHANGELOG.md` lists every change. This section is the upgrade from 2.3.1 and the way back; from 2.1.0, take
 *Upgrading To 2.3* and *Upgrading To 2.3.1* first.
 
-- **Before the repin.** Back up PostgreSQL and keep the dump (two migrations, below):
+- **Before the repin.** Back up PostgreSQL and keep the dump (three migrations, below):
 
   ```bash
   umask 077; docker compose exec -T postgres pg_dump -U stream247 -d stream247 -Fc > stream247-pre-2.4.dump
@@ -990,20 +780,22 @@ stack of 2026-10-29 (M126); M111 changes the soak monitor only.
   candidate's `docker-compose.yml` defaults to the `v2.3.1` images, which have no `supervisor.js`: start it
   only with the three image pins set to `v2.4.0-rc.1`. `.env.production.example` still pins `v2.3.1`, so a
   fresh install that copies it (*Deploy Steps*) sets the three pins to `v2.4.0-rc.1` by hand.
-- **Schema.** Two additive migrations, applied on the first start; the base schema has the same statements
+- **Schema.** Three additive migrations, applied on the first start; the base schema has the same statements
   for a fresh install:
 
   | Migration | Milestone | Change |
   | --- | --- | --- |
   | `20261026_001_resume_interrupted_item` | M124 | `playout_runtime.current_start_offset_seconds`, default `0`: where in its item the process on air started; `playout_runtime.resume_points`, default `[]`: the positions still owed, one per pool, newest first, at most 16; `as_run_log.start_offset_seconds`, default `0`: where each run started. Empty means nothing to continue, and every existing as-run row reads as a run from the start |
   | `20261027_001_team_grant_twitch_user_id` | M125 | `team_access_grants.twitch_user_id`, default `''`: the Twitch user id a grant is bound to; empty for every existing grant, which binds at the member's next sign-in |
+  | `20261125_001_user_session_epoch` | M127 | `users.session_epoch`, default `0`: part of every session cookie's stamp, which a sign-out advances; a constant default, so PostgreSQL 16 adds it without rewriting the table, and `0` keeps every existing session valid |
 
-  After the first start the first command prints `2`. The count query of *Upgrading To 2.3* above
-  (`id >= '20261001_002'`) prints `11` from this release on: its seven migrations, the two of 2.3.1 and
-  these two.
+  After the first start the first command prints `3`, and the second prints one row per user, each `0` until
+  that user's first sign-out. The count query of *Upgrading To 2.3* above (`id >= '20261001_002'`) prints `12`
+  from this release on: its seven migrations, the two of 2.3.1 and these three.
 
   ```bash
-  docker compose exec -T postgres psql -U stream247 -d stream247 -At -c "SELECT COUNT(*) FROM schema_migrations WHERE id IN ('20261026_001_resume_interrupted_item', '20261027_001_team_grant_twitch_user_id')"
+  docker compose exec -T postgres psql -U stream247 -d stream247 -At -c "SELECT COUNT(*) FROM schema_migrations WHERE id IN ('20261026_001_resume_interrupted_item', '20261027_001_team_grant_twitch_user_id', '20261125_001_user_session_epoch')"
+  docker compose exec -T postgres psql -U stream247 -d stream247 -At -c "SELECT session_epoch FROM users"
   ```
 
 - **Settings.** No managed setting is new, and nothing needs setting, except with the shipped file for a
@@ -1024,6 +816,15 @@ stack of 2026-10-29 (M126); M111 changes the soak monitor only.
   `docker-compose.yml` and a stack file with a tmpfs on `/tmp` alike, but not a read-only root file system,
   which sets the marker directory to a volume (*Stack* above).
 
+  One default changes (M127): `SESSION_MAX_AGE_SECONDS`, the longest a session cookie is accepted after the
+  sign-in, is 14 days (`1209600`) when unset, instead of 30. The browser already dropped the cookie after 14
+  days, so only a copied cookie notices; a value that is set still wins. Fixed limits, not configurable and
+  without a variable (M127): a request body to the routes that answer without a session (sign-in, its
+  second-factor step, first-run setup, the relay's auth check) is read only up to 16 KiB, and a Twitch
+  EventSub delivery up to 64 KiB; a larger one is refused with `413` (the relay's auth check answers its
+  usual `403`) before anything else runs. An overlay picture is drawn only up to 8192 px on a side and
+  16 777 216 px (4096 × 4096) in total, by the size its header declares (*What changes on air*, M127).
+
 - **After the repin, the operator.** Everyone is signed out once, since older session cookies carry no
   password stamp (M117): sign in again. A `SESSION_COOKIE` the soak monitor was given before the repin is
   refused, and its incident check then fails the soak; take a new one after signing in. A team member's
@@ -1031,7 +832,15 @@ stack of 2026-10-29 (M126); M111 changes the soak monitor only.
   destination's name, ingest URL, notes, last error and key source, nor the feed's playlist path (M125); a
   monitor that read them finds them only behind the sign-in (`/api/destinations`). A library upload is
   refused (HTTP 507) when it would leave less free space on the media volume than the disk watermark's
-  trigger (Settings → Disk watermark, default 10 %).
+  trigger (Settings → Disk watermark, default 10 %). The update itself signs nobody out beyond the M117
+  sign-in above (a session epoch of `0` signs as before, M127); from then on a sign-out ends every session of
+  that account on every device, and a session lasts at most 14 days. While the stored settings do not open
+  with the current `APP_SECRET` (the incident `secrets.key-mismatch`), every managed-settings form refuses to
+  save with `409` instead of saving over the stored credentials (*Operations*, M127). A sign-in waiting for
+  its second factor at the repin is refused at that step and enters the password again (the challenge has a
+  key of its own, M127). Alert mail requires TLS: implicit on port 465, STARTTLS on every other port, so a
+  plain-text relay without STARTTLS no longer gets the alert and the incident "Alerts are not reaching a
+  channel" opens; there is no setting to turn this off (*Operations*, M127).
 
 What changes on air in the first hours, without touching a setting:
 
@@ -1079,6 +888,24 @@ What changes on air in the first hours, without touching a setting:
   more." A new incident deletes only resolved incidents beyond the newest 100: an open one stays however
   old it is (before, a run of new incidents could push an open critical one out unresolved), so the table
   can hold more than 100 rows while old incidents are open.
+- **M127.** An overlay picture over the size limit (*Settings* above), or a raster picture whose header does
+  not give its size, is drawn empty like a refused address and asked again after a minute, in the studio
+  preview and on air; an SVG picture is not measured. A studio preview no longer waits behind another
+  preview's slow picture; at most two previews fetch and draw at once, one per user, and a user's next
+  preview waits for their last one. A failed team sign-in with Twitch shows in the audit log as
+  `twitch.login_rejected` (at most one per kind of failure per minute, with the number left out since the
+  last row), no longer as `twitch.error` on the bot connection. The worker
+  logs `twitch.connection.write.dropped` when a disconnect or reconnect made while it talked to Twitch wins
+  over its write; not expected on a healthy day. A chat line that Twitch moderation deletes, or of a user
+  banned or timed out, leaves the stored recent events, and the public `/api/channel/live` carries no chat
+  lines (nothing on `/channel` showed them).
+- **M128.** Every answer of `web` carries five security headers, and `/channel` a report-only script policy
+  (*Security Headers* under *Reverse Proxy And URL Notes*). A proxy that sets the same headers keeps one source.
+  `/api/channel/live` no longer carries `playout.message`, answers from a 5-second shared cache and limits
+  each address to 120 requests a minute (`429` with `retry-after`). Behind a CDN, all viewers share the CDN's
+  address; see *The public status JSON* in `docs/operations.md`. No schema change: after a reverse repin the
+  headers and the limit are gone and the operator's status text is public again; browsers that saw the HSTS
+  header keep using HTTPS for that host name for a year all the same.
 
 #### Rollback to 2.3.1
 
@@ -1107,7 +934,7 @@ and the pre-upgrade dump is not needed for it.
 
 What 2.3.1 does with what 2.4 left behind; none of it needs a step:
 
-- **Schema.** 2.3.1 never reads the four columns and leaves them in place: its readers map the fields they
+- **Schema.** 2.3.1 never reads the five columns and leaves them in place: its readers map the fields they
   know, its schema check at startup looks only for the columns it declares, and its migration runner skips
   ids it does not know. Its runtime write names its own columns, so `resume_points` and
   `current_start_offset_seconds` keep what 2.4 wrote last; its as-run rows get `start_offset_seconds` `0`.
@@ -1120,12 +947,32 @@ What 2.3.1 does with what 2.4 left behind; none of it needs a step:
   whole-state write (`DELETE FROM team_access_grants`, then each grant again without the column; a
   moderator's `!game` start or stop or a blueprint apply runs it) empties `twitch_user_id`; after a roll
   forward an empty id binds again at the member's next sign-in. A layer 2.4 drew empty draws again.
+- **M127.** 2.3.1 ignores `users.session_epoch`, and its first whole-state write (it deletes and inserts the
+  users again without the column) sets every epoch back to `0`. While 2.3.1 runs a sign-out ends only the
+  cookie in that browser, and after a roll forward a cookie that a sign-out had ended can be valid again until
+  it expires (14 days at most). The reverse repin itself signs out everyone, whatever their epoch (*M117*
+  below). Nothing is needed
+  before the reverse repin. After the roll forward, end every session of every account, Twitch team members
+  included, by advancing all epochs:
+  `docker compose exec -T postgres psql -U stream247 -d stream247 -c "UPDATE users SET session_epoch = session_epoch + 1"`.
+  Changing the owner password is not enough: it ends only the local owner's sessions, and Twitch sign-ins
+  carry no password stamp. The other M127 findings apply again under 2.3.1 (a whole-row write-back of a sign-in,
+  of a grant or of the worker's Twitch connection, the worker's source syncs and destination checks writing
+  whole rows back over an operator's disable, URL change or delete, unbounded request bodies, a
+  managed-settings save over credentials it cannot read, alert mail without STARTTLS on a port other than
+  465 in plain text). While 2.3.1 runs, the second factor of a local owner is not enforced: 2.3.1
+  signs the challenge that its sign-in returns after the password alone exactly like a session cookie, so the
+  password alone gives an owner session. A challenge that 2.4 issued has a key and a shape of its own and is
+  refused by 2.3.1 as a session. Keep a rollback short; with a password that may have leaked, change it first.
 - **M117.** 2.3.1 does not know the password stamp and reads it as the cookie's issue time. The stamp
-  depends only on the password and the installation's secret (every Twitch sign-in carries the same one),
-  and almost every stamp is not a number, so everyone signs in again at the rollback, and once more after a
-  roll forward (2.3.1's cookies carry no stamp). A stamp that happens to read as a number (the chance is
-  about one in 1 500) passes as an issue time in the future, and 2.3.1 then accepts every cookie that
-  carries it with no end, also after the password is changed: keep a rollback short.
+  depends on the password, the account's session epoch (M127) and the installation's secret (every Twitch
+  sign-in at epoch `0` carries the same one), and almost every stamp is not a number, so everyone signs in
+  again at the rollback, and once more after a roll forward (2.3.1's cookies carry no stamp). A stamp that
+  happens to read as a number (the chance is about one in 1 500) passes as an issue time in the future, and
+  2.3.1 then accepts every cookie that carries it with no end, also after the password is changed. Each
+  sign-out under 2.4 makes a new stamp, so the chance applies again for each account and each sign-out, and
+  2.3.1 accepts again a cookie that a 2.4 sign-out had ended if its stamp reads as a number: keep a rollback
+  short.
 - **M120.** A Refresh and a queue rebuild waiting together (`refresh_and_rebuild_queue`) at the rollback are
   cleared by 2.3.1's first cycle without being carried out; press them again if one was waiting.
   *Operator holds* is gone, and an admin action can clear another's waiting Refresh again.
