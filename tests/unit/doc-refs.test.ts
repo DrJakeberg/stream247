@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
+import { ADMIN_RUNBOOKS, describeAdminRunbooks } from "../../apps/web/lib/admin-runbooks";
 
 /**
  * No rule file or doc points at a file that does not exist.
@@ -12,9 +13,11 @@ import path from "node:path";
  * or a deletion has to take its references along.
  *
  * Checked: `AGENTS.md`, `PLANS.md` with the two files it points to since M121 (`planning/dut-checks.md`,
- * `planning/milestone-notes.md`), `README.md`, `CONTRIBUTING.md` and `docs/*.md`. Not checked: the
- * archive under `planning/archive/`, which records history as it was, and `CHANGELOG.md`, whose
- * release sections describe the tree of their release.
+ * `planning/milestone-notes.md`), `README.md`, `CONTRIBUTING.md`, `docs/*.md` and, since the order
+ * audit of 2026-11-25, the session skills (`SKILL.md` under `.claude/skills/`). Paths under `.claude/`
+ * count as repo paths too, so a renamed hook or skill fails here and not in the next session that
+ * follows the rule. Not checked: the archive under `planning/archive/`, which records history as it was,
+ * and `CHANGELOG.md`, whose release sections describe the tree of their release.
  *
  * A path exists when git knows it (tracked, or new and not ignored) and it is on disk. Until the
  * 2026-10-05 review the test asked the disk alone, so it depended on gitignored build output: a
@@ -28,7 +31,7 @@ const ROOT = process.cwd();
 /** Paths that appear in the docs but exist only at run time, inside a container or data volume. */
 const RUNTIME_PATHS = new Set(["data/app/state.json"]);
 
-const TOP_LEVEL_DIR = /^(apps|packages|docs|scripts|tests|docker|planning|\.github)\//;
+const TOP_LEVEL_DIR = /^(apps|packages|docs|scripts|tests|docker|planning|\.github|\.claude)\//;
 const FILE_EXTENSION = /\.(md|ts|tsx|mts|mjs|cjs|js|json|ya?ml|sh|sql|css|Dockerfile|example|toml)$/;
 const PATH_CHARACTERS = /^[A-Za-z0-9_.@\-/[\]]+$/;
 
@@ -36,6 +39,9 @@ function checkedFiles() {
   const docs = readdirSync(path.join(ROOT, "docs"))
     .filter((name) => name.endsWith(".md"))
     .map((name) => `docs/${name}`);
+  const skills = readdirSync(path.join(ROOT, ".claude/skills"))
+    .map((name) => `.claude/skills/${name}/SKILL.md`)
+    .filter((skill) => existsSync(path.join(ROOT, skill)));
   return [
     "AGENTS.md",
     "PLANS.md",
@@ -43,7 +49,8 @@ function checkedFiles() {
     "planning/milestone-notes.md",
     "README.md",
     "CONTRIBUTING.md",
-    ...docs
+    ...docs,
+    ...skills
   ];
 }
 
@@ -130,10 +137,44 @@ function missingReferences(relativeFile: string, index: Set<string>) {
     .map(({ line, path: reference }) => `${relativeFile}:${line} \`${reference}\``);
 }
 
+/** Where the web app's own text lives; a doc it names reaches the operator on a page or in an error. */
+const WEB_SOURCE_DIRS = ["apps/web/app", "apps/web/components", "apps/web/lib"];
+const WEB_SOURCE_FILE = /\.(ts|tsx|css)$/;
+
+function webSourceFiles(relativeDir: string): string[] {
+  return readdirSync(path.join(ROOT, relativeDir), { withFileTypes: true }).flatMap((entry) => {
+    const relative = path.posix.join(relativeDir, entry.name);
+    if (entry.isDirectory()) {
+      return entry.name === "node_modules" || entry.name === ".next" ? [] : webSourceFiles(relative);
+    }
+    return WEB_SOURCE_FILE.test(entry.name) ? [relative] : [];
+  });
+}
+
+/**
+ * Every `docs/<name>.md` the web source names, with `file:line`, that does not exist. Until M129 the
+ * Runbooks line in Admin settings pointed the operator at three docs that were never written.
+ */
+function missingWebDocReferences(index: Set<string>) {
+  return WEB_SOURCE_DIRS.flatMap(webSourceFiles).flatMap((relativeFile) =>
+    readFileSync(path.join(ROOT, relativeFile), "utf8")
+      .split("\n")
+      .flatMap((text, lineIndex) =>
+        [...text.matchAll(/\bdocs\/[\w.-]+\.md\b/g)]
+          .filter((match) => !resolvesInRepo(match[0], index))
+          .map((match) => `${relativeFile}:${lineIndex + 1} \`${match[0]}\``)
+      )
+  );
+}
+
+function escapeRegExp(text: string) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 describe("doc references", () => {
   it("recognises repo paths and skips what is not one", () => {
     const sample = [
-      "Read `AGENTS.md` and `docs/operations.md:12`, then `apps/web`.",
+      "Read `AGENTS.md` and `docs/operations.md:12`, then `apps/web` and `.claude/hooks/session-start.sh`.",
       "Not paths: `pnpm validate`, `/root/stream247`, `https://x.y/z.md`, `~/logs/soak-<stamp>.log`, `v2.2.0`.",
       "Anchored: `docs/deployment.md#upgrading`, glob `docs/*.md`, quoted `` `docs/quoted.md` ``."
     ].join("\n");
@@ -142,6 +183,7 @@ describe("doc references", () => {
       "AGENTS.md",
       "docs/operations.md",
       "apps/web",
+      ".claude/hooks/session-start.sh",
       "docs/deployment.md"
     ]);
   });
@@ -163,8 +205,33 @@ describe("doc references", () => {
     expect(resolvesInRepo("docs/deployment.md", index)).toBe(false);
   });
 
+  it("checks the session skills", () => {
+    expect(checkedFiles()).toEqual(
+      expect.arrayContaining([".claude/skills/milestone-pr/SKILL.md", ".claude/skills/release/SKILL.md"])
+    );
+  });
+
   const index = gitRepoIndex();
   it.each(checkedFiles())("%s names only files that exist", (relativeFile) => {
     expect(missingReferences(relativeFile, index)).toEqual([]);
+  });
+
+  it("web source names only docs that exist", () => {
+    expect(missingWebDocReferences(index)).toEqual([]);
+  });
+
+  it("Admin settings renders the Runbooks line from the checked list", () => {
+    const settingsPage = readFileSync(path.join(ROOT, "apps/web/app/(admin)/settings/page.tsx"), "utf8");
+    expect(settingsPage).toContain("{describeAdminRunbooks()}");
+    expect(describeAdminRunbooks()).toBe(
+      'See "Safe Upgrade Flow" and "Release Channels And Tags" in docs/deployment.md, and "Backup And Restore" in docs/operations.md.'
+    );
+    expect(describeAdminRunbooks()).not.toMatch(/[*`]/);
+  });
+
+  it.each(ADMIN_RUNBOOKS)("the Runbooks line names $doc with its heading $heading", ({ doc, heading }) => {
+    expect(resolvesInRepo(doc, index)).toBe(true);
+    const markdown = readFileSync(path.join(ROOT, doc), "utf8");
+    expect(markdown).toMatch(new RegExp(`^#{2,4} ${escapeRegExp(heading)}\\s*$`, "m"));
   });
 });
